@@ -1,10 +1,15 @@
 package agent
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +18,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 // dshHome is a temp home a dsh test runs in, with magpie's own files kept
@@ -420,4 +426,702 @@ func TestDshOwnModelsAreDshs(t *testing.T) {
 	d := distro{Name: "Stopped", Root: t.TempDir(), Home: "/home/me", Gateway: "172.20.0.1"}
 	k := wslKindOf("dsh")
 	own("dsh in a stopped distro", asleep(wslAgent(k, d), k, d).Field("model").Options(nil))
+}
+
+// Yetone/magpie#12033 (Part 1): recreating ~/.dsh/settings.yaml when
+// deepseek-acp is absent (or after DSH 0.4.0 migrated it to
+// settings.yaml.imported) triggers DSH's legacy importer on every boot and
+// causes a cordis.patch.yml rewrite loop.
+func TestDshSettingsNotRecreatedAfterImportWithoutACP(t *testing.T) {
+	home := dshTempHome(t)
+	if err := provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k", Models: []string{"pro", "flash"}}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(home, ".dsh")
+	t.Setenv("DSH_HOME", dir)
+	desktop := filepath.Join(dir, "profiles", "desktop", "cordis.patch.yml")
+	if err := os.MkdirAll(filepath.Dir(desktop), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(desktop, []byte(dshProfileTemplate), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(dir, "settings.yaml")
+	imported := settings + ".imported"
+	if err := os.WriteFile(imported, []byte("llm-deepseek:\n  thinking: enabled\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := dsh(home)
+	if err := a.Field("model").Set("magpie/deepseek/pro"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(settings); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(settings)
+		t.Fatalf("Set recreated settings.yaml when settings.yaml.imported exists and deepseek-acp is absent:\n%s", b)
+	}
+	if err := a.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(settings); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(settings)
+		t.Fatalf("Sync recreated settings.yaml when settings.yaml.imported exists and deepseek-acp is absent:\n%s", b)
+	}
+	if trouble := dshWiredOnce(); trouble != "" {
+		t.Fatal(trouble)
+	}
+	if _, err := os.Stat(settings); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(settings)
+		t.Fatalf("dshWiredOnce recreated settings.yaml when settings.yaml.imported exists and deepseek-acp is absent:\n%s", b)
+	}
+}
+
+// Yetone/magpie#12033 (Part 2): writing <profile>/cordis.patch.yml must
+// coordinate on <profile>/package.json.lock so magpie waits for an active
+// DSH/dshmarket writer and reads the updated patch file inside the lock
+// instead of clobbering concurrent changes.
+func TestDshProfileLockWaitsAndPreservesConcurrentEdits(t *testing.T) {
+	home := dshTempHome(t)
+	dir := filepath.Join(home, ".dsh")
+	profileDir := filepath.Join(dir, "profiles", "web")
+	patch := filepath.Join(profileDir, "cordis.patch.yml")
+	lockPath := filepath.Join(profileDir, "package.json.lock")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initial := "# Your patch layer for this dsh profile.\n- id: existing\n  config:\n    a: 1\n"
+	if err := os.WriteFile(patch, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an active DSH / dshmarket process holding package.json.lock.
+	if err := os.WriteFile(lockPath, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		done <- dshChange(here(home), patch, func(_ place, items []dshItem) ([]dshItem, bool, error) {
+			items = append(items, dshItem{
+				id:    "magpie-entry",
+				lines: []string{"- id: magpie-entry", "  config:", "    from: magpie"},
+			})
+			return items, true, nil
+		})
+	}()
+	<-started
+
+	// Give dshChange time to attempt writing while the lock is held.
+	select {
+	case err := <-done:
+		t.Fatalf("dshChange returned while package.json.lock was held by an active process (err=%v)", err)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// While still holding package.json.lock, simulate DSH/dshmarket saving
+	// an entry to cordis.patch.yml, then release the lock.
+	concurrent := initial + "- id: dshmarket-plugin\n  config:\n    enabled: true\n"
+	if err := os.WriteFile(patch, []byte(concurrent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("dshChange failed after lock release: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("dshChange did not finish after package.json.lock was released")
+	}
+
+	got, err := os.ReadFile(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+	for _, want := range []string{"- id: existing", "- id: dshmarket-plugin", "- id: magpie-entry"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %q after coordinated write:\n%s", want, s)
+		}
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("package.json.lock was left behind: %v", err)
+	}
+}
+
+// Legitimate deepseek-acp users (with deepseek-acp on PATH, or with an
+// existing settings.yaml on disk) still get settings.yaml maintained,
+// while fresh DSH 0.4.0 homes without deepseek-acp never get a spurious
+// settings.yaml created.
+func TestDshSettingsWrittenWhenACPInstalled(t *testing.T) {
+	t.Run("fresh home without deepseek-acp creates no settings.yaml", func(t *testing.T) {
+		home := dshTempHome(t)
+		if err := provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k", Models: []string{"pro", "flash"}}); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(home, ".dsh")
+		t.Setenv("DSH_HOME", dir)
+		desktop := filepath.Join(dir, "profiles", "desktop", "cordis.patch.yml")
+		if err := os.MkdirAll(filepath.Dir(desktop), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(desktop, []byte(dshProfileTemplate), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := dsh(home).Field("model").Set("magpie/deepseek/pro"); err != nil {
+			t.Fatal(err)
+		}
+		if trouble := dshWiredOnce(); trouble != "" {
+			t.Fatal(trouble)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "settings.yaml")); !os.IsNotExist(err) {
+			t.Fatalf("settings.yaml created without deepseek-acp: %v", err)
+		}
+	})
+
+	t.Run("deepseek-acp binary on PATH writes settings.yaml", func(t *testing.T) {
+		home := dshTempHome(t)
+		if err := provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k", Models: []string{"pro", "flash"}}); err != nil {
+			t.Fatal(err)
+		}
+		binDir := t.TempDir()
+		binName := "deepseek-acp"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+			t.Setenv("PATHEXT", ".EXE;.CMD")
+		}
+		testenv.Program(t, filepath.Join(binDir, binName), "#!/bin/sh\n")
+		t.Setenv("PATH", binDir)
+		prev := dshACPInstalled
+		dshACPInstalled = realDshACPInstalled
+		t.Cleanup(func() { dshACPInstalled = prev })
+
+		dir := filepath.Join(home, ".dsh")
+		t.Setenv("DSH_HOME", dir)
+		web := filepath.Join(dir, "profiles", "web", "cordis.patch.yml")
+		if err := os.MkdirAll(filepath.Dir(web), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(web, []byte(dshProfileTemplate), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := dsh(home).Field("model").Set("magpie/deepseek/pro"); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "settings.yaml"))
+		if err != nil {
+			t.Fatalf("settings.yaml not written with deepseek-acp on PATH: %v", err)
+		}
+		if !strings.Contains(string(b), "llm-pi-ai:\n  providers:\n    magpie:\n") {
+			t.Fatalf("settings.yaml missing magpie route:\n%s", b)
+		}
+	})
+
+	t.Run("existing settings.yaml is updated even without deepseek-acp on PATH", func(t *testing.T) {
+		home := dshTempHome(t)
+		if err := provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k", Models: []string{"pro", "flash"}}); err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(home, ".dsh")
+		t.Setenv("DSH_HOME", dir)
+		web := filepath.Join(dir, "profiles", "web", "cordis.patch.yml")
+		if err := os.MkdirAll(filepath.Dir(web), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(web, []byte(dshProfileTemplate), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		settings := filepath.Join(dir, "settings.yaml")
+		if err := os.WriteFile(settings, []byte("ui:\n  theme: dark\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := dsh(home)
+		if err := a.Field("model").Set("magpie/deepseek/pro"); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), "theme: dark") || !strings.Contains(string(b), "    magpie:\n") {
+			t.Fatalf("existing settings.yaml not updated:\n%s", b)
+		}
+		// Once DSH renames settings.yaml -> settings.yaml.imported, magpie does not recreate it.
+		if err := os.Rename(settings, settings+".imported"); err != nil {
+			t.Fatal(err)
+		}
+		if trouble := dshWiredOnce(); trouble != "" {
+			t.Fatal(trouble)
+		}
+		if _, err := os.Stat(settings); !os.IsNotExist(err) {
+			t.Fatalf("settings.yaml recreated after DSH imported it: %v", err)
+		}
+	})
+}
+
+func TestDshProfileLockStaleRecovery(t *testing.T) {
+	setup := func(t *testing.T) (home, patch, lockPath string) {
+		t.Helper()
+		home = dshTempHome(t)
+		profileDir := filepath.Join(home, ".dsh", "profiles", "web")
+		patch = filepath.Join(profileDir, "cordis.patch.yml")
+		lockPath = filepath.Join(profileDir, "package.json.lock")
+		if err := os.MkdirAll(profileDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(patch, []byte("# mine\n[]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		prevBackoff := dshLockBackoffStart
+		dshLockBackoffStart = 2 * time.Millisecond
+		t.Cleanup(func() { dshLockBackoffStart = prevBackoff })
+		return home, patch, lockPath
+	}
+
+	writeEntry := func(t *testing.T, home, patch string) error {
+		t.Helper()
+		return dshChange(here(home), patch, func(_ place, items []dshItem) ([]dshItem, bool, error) {
+			return append(items, dshItem{id: "ok", lines: []string{"- id: ok"}}), true, nil
+		})
+	}
+
+	t.Run("dead plain PID recovered promptly", func(t *testing.T) {
+		home, patch, lockPath := setup(t)
+		prevAlive := dshLockPIDAlive
+		dshLockPIDAlive = func(pid int) (bool, bool) { return pid == os.Getpid(), true }
+		t.Cleanup(func() { dshLockPIDAlive = prevAlive })
+
+		if err := os.WriteFile(lockPath, []byte("999999"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEntry(t, home, patch); err != nil {
+			t.Fatalf("dead PID lock not recovered: %v", err)
+		}
+		if b, _ := os.ReadFile(patch); !strings.Contains(string(b), "- id: ok") {
+			t.Fatalf("patch not updated:\n%s", b)
+		}
+		if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+			t.Fatalf("lock file leaked: %v", err)
+		}
+		if _, err := os.Stat(lockPath + ".reap"); !os.IsNotExist(err) {
+			t.Fatalf("reap guard leaked: %v", err)
+		}
+	})
+
+	t.Run("dead JSON PID recovered promptly", func(t *testing.T) {
+		home, patch, lockPath := setup(t)
+		prevAlive := dshLockPIDAlive
+		dshLockPIDAlive = func(pid int) (bool, bool) { return pid == os.Getpid(), true }
+		t.Cleanup(func() { dshLockPIDAlive = prevAlive })
+
+		if err := os.WriteFile(lockPath, []byte(`{"pid":999998,"at":1}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEntry(t, home, patch); err != nil {
+			t.Fatalf("dead JSON PID lock not recovered: %v", err)
+		}
+		if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+			t.Fatalf("lock file leaked: %v", err)
+		}
+	})
+
+	t.Run("fresh empty lock is waited on rather than deleted", func(t *testing.T) {
+		home, patch, lockPath := setup(t)
+		prevWait, prevStale := dshLockWait, dshLockStale
+		dshLockWait = 80 * time.Millisecond
+		dshLockStale = 30 * time.Second
+		t.Cleanup(func() { dshLockWait, dshLockStale = prevWait, prevStale })
+
+		// Simulate a writer that just created package.json.lock with O_EXCL
+		// and has not written its PID yet.
+		if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEntry(t, home, patch); err == nil {
+			t.Fatal("fresh empty lock was prematurely deleted")
+		}
+		if _, err := os.Stat(lockPath); err != nil {
+			t.Fatalf("fresh empty lock was removed: %v", err)
+		}
+	})
+
+	t.Run("old empty and corrupt locks recovered cleanly", func(t *testing.T) {
+		for _, content := range []string{"", "not-a-pid", "-5", "0", "{bad json"} {
+			home, patch, lockPath := setup(t)
+			if err := os.WriteFile(lockPath, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-2 * dshLockStale)
+			if err := os.Chtimes(lockPath, old, old); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeEntry(t, home, patch); err != nil {
+				t.Fatalf("old lock %q not recovered: %v", content, err)
+			}
+			if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+				t.Fatalf("old lock %q leaked: %v", content, err)
+			}
+		}
+	})
+
+	t.Run("live PID with old mtime is never deleted", func(t *testing.T) {
+		home, patch, lockPath := setup(t)
+		prevWait := dshLockWait
+		dshLockWait = 80 * time.Millisecond
+		t.Cleanup(func() { dshLockWait = prevWait })
+
+		liveBody := strconv.Itoa(os.Getpid())
+		if err := os.WriteFile(lockPath, []byte(liveBody), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-10 * dshLockStale)
+		if err := os.Chtimes(lockPath, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEntry(t, home, patch); err == nil {
+			t.Fatal("live PID lock with old mtime was stolen")
+		}
+		got, err := os.ReadFile(lockPath)
+		if err != nil || string(got) != liveBody {
+			t.Fatalf("live lock was modified or removed: err=%v body=%q", err, got)
+		}
+		if b, _ := os.ReadFile(patch); string(b) != "# mine\n[]\n" {
+			t.Fatalf("patch modified despite lock timeout:\n%s", b)
+		}
+	})
+
+	t.Run("unreadable lock waits while fresh and recovers once stale", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0000 does not prevent reads on Windows or as root")
+		}
+		home, patch, lockPath := setup(t)
+		prevWait, prevStale := dshLockWait, dshLockStale
+		dshLockWait = 60 * time.Millisecond
+		dshLockStale = 30 * time.Second
+		t.Cleanup(func() { dshLockWait, dshLockStale = prevWait, prevStale })
+
+		if err := os.WriteFile(lockPath, []byte("999999"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockPath, 0o600) })
+		if err := writeEntry(t, home, patch); err == nil {
+			t.Fatal("fresh unreadable lock was prematurely removed")
+		}
+		old := time.Now().Add(-2 * dshLockStale)
+		if err := os.Chtimes(lockPath, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeEntry(t, home, patch); err != nil {
+			t.Fatalf("stale unreadable lock was not recovered: %v", err)
+		}
+		if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+			t.Fatalf("lock file leaked after stale unreadable recovery: %v", err)
+		}
+	})
+}
+
+func TestDshProfileLockTimeoutAndCancelLeaveLiveLockAndPatchIntact(t *testing.T) {
+	home := dshTempHome(t)
+	profileDir := filepath.Join(home, ".dsh", "profiles", "web")
+	patch := filepath.Join(profileDir, "cordis.patch.yml")
+	lockPath := filepath.Join(profileDir, "package.json.lock")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := "# mine\n- id: keep\n  config:\n    v: 1\n"
+	if err := os.WriteFile(patch, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	liveBody := strconv.Itoa(os.Getpid())
+	if err := os.WriteFile(lockPath, []byte(liveBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	liveStat, err := os.Lstat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prevWait, prevBackoff := dshLockWait, dshLockBackoffStart
+	dshLockWait = 60 * time.Millisecond
+	dshLockBackoffStart = 5 * time.Millisecond
+	t.Cleanup(func() { dshLockWait, dshLockBackoffStart = prevWait, prevBackoff })
+
+	// Timeout case
+	if err := dshChange(here(home), patch, func(_ place, items []dshItem) ([]dshItem, bool, error) {
+		t.Error("change callback ran without holding the lock")
+		return items, true, nil
+	}); err == nil {
+		t.Fatal("expected timeout error while live lock held")
+	}
+
+	// Context cancellation case
+	dshLockWait = 5 * time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := dshChangeContext(ctx, here(home), patch, func(_ place, items []dshItem) ([]dshItem, bool, error) {
+		t.Error("change callback ran after context cancellation")
+		return items, true, nil
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want context.DeadlineExceeded", err)
+	}
+
+	// Verify live holder's lock and cordis.patch.yml are completely untouched.
+	curStat, err := os.Lstat(lockPath)
+	if err != nil || !os.SameFile(liveStat, curStat) {
+		t.Fatalf("live lock was removed or replaced: err=%v", err)
+	}
+	if b, _ := os.ReadFile(patch); string(b) != orig {
+		t.Fatalf("cordis.patch.yml corrupted:\n%s", b)
+	}
+
+	// Release live lock, then confirm an error inside change cleans up our lock.
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("boom")
+	if err := dshChange(here(home), patch, func(_ place, items []dshItem) ([]dshItem, bool, error) {
+		return nil, false, boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("got %v, want boom", err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("lock leaked after callback error: %v", err)
+	}
+}
+
+func TestDshProfileLockConcurrentContention(t *testing.T) {
+	home := dshTempHome(t)
+	profileDir := filepath.Join(home, ".dsh", "profiles", "web")
+	patch := filepath.Join(profileDir, "cordis.patch.yml")
+	lockPath := filepath.Join(profileDir, "package.json.lock")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(patch, []byte("# concurrent\n[]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prevBackoff := dshLockBackoffStart
+	dshLockBackoffStart = 2 * time.Millisecond
+	t.Cleanup(func() { dshLockBackoffStart = prevBackoff })
+
+	const (
+		magpieWorkers   = 4
+		externalWorkers = 4
+		writesPerWorker = 5
+	)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, (magpieWorkers+externalWorkers)*writesPerWorker)
+
+	// Magpie writers using dshChange
+	for w := range magpieWorkers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := range writesPerWorker {
+				id := fmt.Sprintf("magpie-%d-%d", w, i)
+				if err := dshChange(here(home), patch, func(_ place, items []dshItem) ([]dshItem, bool, error) {
+					items = append(items, dshItem{id: id, lines: []string{"- id: " + id}})
+					return items, true, nil
+				}); err != nil {
+					errs <- fmt.Errorf("magpie worker %s: %w", id, err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	// External DSH/dshmarket writers using the same package.json.lock protocol
+	for w := range externalWorkers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := range writesPerWorker {
+				id := fmt.Sprintf("dsh-%d-%d", w, i)
+				unlock, err := dshLockProfile(context.Background(), lockPath, true)
+				if err != nil {
+					errs <- fmt.Errorf("external lock %s: %w", id, err)
+					return
+				}
+				head, items, rerr := dshRead(patch)
+				if rerr == nil {
+					items = append(items, dshItem{id: id, lines: []string{"- id: " + id}})
+					rerr = dshWrite(patch, head, items)
+				}
+				unlock()
+				if rerr != nil {
+					errs <- fmt.Errorf("external write %s: %w", id, rerr)
+					return
+				}
+			}
+		}(w)
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	b, err := os.ReadFile(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for w := range magpieWorkers {
+		for i := range writesPerWorker {
+			want := fmt.Sprintf("- id: magpie-%d-%d", w, i)
+			if !strings.Contains(s, want) {
+				t.Errorf("lost update: missing %q in:\n%s", want, s)
+			}
+		}
+	}
+	for w := range externalWorkers {
+		for i := range writesPerWorker {
+			want := fmt.Sprintf("- id: dsh-%d-%d", w, i)
+			if !strings.Contains(s, want) {
+				t.Errorf("lost update: missing %q in:\n%s", want, s)
+			}
+		}
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("package.json.lock left behind: %v", err)
+	}
+	if _, err := os.Stat(lockPath + ".reap"); !os.IsNotExist(err) {
+		t.Fatalf("reap guard left behind: %v", err)
+	}
+}
+
+// Audit P1-2: a WSL DSH profile lives in the Linux guest's PID namespace,
+// so Windows magpie must never probe the host OS PID table with a Linux PID
+// written into package.json.lock; a fresh lock with a PID unknown on the
+// host must wait rather than be reaped immediately.
+func TestDshProfileLockWSLDoesNotProbeHostPID(t *testing.T) {
+	home := dshTempHome(t)
+	profileDir := filepath.Join(home, ".dsh", "profiles", "web")
+	patch := filepath.Join(profileDir, "cordis.patch.yml")
+	lockPath := filepath.Join(profileDir, "package.json.lock")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := "# wsl\n[]\n"
+	if err := os.WriteFile(patch, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Fresh lock containing a Linux guest PID that does not exist on the host.
+	if err := os.WriteFile(lockPath, []byte("999999"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	probed := false
+	prevAlive, prevWait, prevBackoff := dshLockPIDAlive, dshLockWait, dshLockBackoffStart
+	dshLockPIDAlive = func(pid int) (bool, bool) {
+		probed = true
+		return false, true
+	}
+	dshLockWait = 60 * time.Millisecond
+	dshLockBackoffStart = 5 * time.Millisecond
+	t.Cleanup(func() {
+		dshLockPIDAlive, dshLockWait, dshLockBackoffStart = prevAlive, prevWait, prevBackoff
+	})
+
+	wslPlace := place{
+		home:  home,
+		wsl:   &distro{Name: "Ubuntu"},
+		spell: func(p string) string { return p },
+	}
+	err := dshChange(wslPlace, patch, func(_ place, items []dshItem) ([]dshItem, bool, error) {
+		return append(items, dshItem{id: "wsl-entry", lines: []string{"- id: wsl-entry"}}), true, nil
+	})
+	if err == nil {
+		t.Fatal("WSL dshChange reaped a fresh Linux-PID lock instead of waiting")
+	}
+	if probed {
+		t.Fatal("WSL dshChange probed the host OS PID table with a guest PID")
+	}
+	if b, _ := os.ReadFile(lockPath); string(b) != "999999" {
+		t.Fatalf("fresh WSL lock was modified or removed: %q", b)
+	}
+	if b, _ := os.ReadFile(patch); string(b) != orig {
+		t.Fatalf("patch was modified despite active WSL lock:\n%s", b)
+	}
+
+	// Once the WSL lock's mtime ages past dshLockStale, it is recovered safely by mtime.
+	old := time.Now().Add(-2 * dshLockStale)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := dshChange(wslPlace, patch, func(_ place, items []dshItem) ([]dshItem, bool, error) {
+		return append(items, dshItem{id: "wsl-entry", lines: []string{"- id: wsl-entry"}}), true, nil
+	}); err != nil {
+		t.Fatalf("stale WSL lock was not recovered by mtime: %v", err)
+	}
+	if probed {
+		t.Fatal("WSL mtime recovery probed the host OS PID table")
+	}
+	if b, _ := os.ReadFile(patch); !strings.Contains(string(b), "- id: wsl-entry") {
+		t.Fatalf("patch missing entry after stale WSL lock recovery:\n%s", b)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("lock leaked after WSL recovery: %v", err)
+	}
+}
+
+// Audit P1-1: dshReapStaleLock must re-check mtime equality and
+// unconditionally re-evaluate dshIsLockStale before removing path, so a
+// lock whose mtime/content became fresh (e.g. replaced on Windows or
+// refreshed in place while empty) is never deleted.
+func TestDshProfileLockReapRevalidatesStaleness(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "package.json.lock")
+	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * dshLockStale)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	staleFI, _, _, notExist, isDir := dshReadLockInfo(lockPath)
+	if notExist || isDir || staleFI == nil {
+		t.Fatalf("dshReadLockInfo failed: notExist=%v isDir=%v fi=%v", notExist, isDir, staleFI)
+	}
+	// Refresh mtime to now (same empty content, now fresh — not stale).
+	now := time.Now()
+	if err := os.Chtimes(lockPath, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if dshReapStaleLock(lockPath, staleFI, true) {
+		t.Fatal("dshReapStaleLock deleted a freshly updated empty lock")
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		t.Fatalf("fresh lock was deleted: %v", err)
+	}
+
+	// Replace the file entirely with a fresh live-PID lock: must not be deleted.
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	staleFI, _, _, notExist, isDir = dshReadLockInfo(lockPath)
+	if notExist || isDir || staleFI == nil {
+		t.Fatalf("dshReadLockInfo failed: notExist=%v isDir=%v fi=%v", notExist, isDir, staleFI)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	liveBody := strconv.Itoa(os.Getpid())
+	if err := os.WriteFile(lockPath, []byte(liveBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if dshReapStaleLock(lockPath, staleFI, true) {
+		t.Fatal("dshReapStaleLock deleted a newly replaced live lock")
+	}
+	if got, err := os.ReadFile(lockPath); err != nil || string(got) != liveBody {
+		t.Fatalf("newly replaced live lock altered: err=%v got=%q", err, got)
+	}
 }

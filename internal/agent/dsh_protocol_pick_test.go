@@ -38,6 +38,7 @@ func dshSettingsRoutes(t *testing.T, dir string) map[string]dshPiRoute {
 // the start moved with its model, the routes left with none gone, in the
 // profile and settings.yaml alike, and a sync and a round after leave it.
 func TestDshProtocolPickPutsEveryModelOnItsRoute(t *testing.T) {
+	dshWithACP(t)
 	home, dir, web := dshProtocolHome(t)
 	dshKeyFixture(dir)
 	os.WriteFile(web, []byte("# Your patch layer for this dsh profile.\n"+dshMineRow), 0o644)
@@ -133,6 +134,7 @@ func TestDshProtocolPickPutsEveryModelOnItsRoute(t *testing.T) {
 // (dshAPI, TestDshRouteKeepsTheAPIPickedInDsh). Another home's pick is its
 // own.
 func TestDshProtocolPickTakesOverAnAPISetInDsh(t *testing.T) {
+	dshWithACP(t)
 	home, dir, web := dshProtocolHome(t)
 	dshKeyFixture(dir)
 	os.WriteFile(web, []byte("# Your patch layer for this dsh profile.\n"), 0o644)
@@ -237,6 +239,7 @@ func TestDshProtocolPickMovesAGeminiOffGooglesRoute(t *testing.T) {
 // page with its address in the same write: Messages asked at the address
 // for Responses isn't answered.
 func TestDshProtocolPickMovesTheAddressWithTheAPI(t *testing.T) {
+	dshWithACP(t)
 	home, dir, web := dshProtocolHome(t)
 	dshKeyFixture(dir)
 	writeFile(t, web, "# Your patch layer for this dsh profile.\n")

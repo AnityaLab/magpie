@@ -78,6 +78,10 @@ func TestMain(m *testing.M) {
 	// it say their own (opencode_v2_test.go)
 	realOpenCodeVersion = openCodeVersion
 	openCodeVersion = func() string { return "" }
+	// nor whether deepseek-acp is installed on this machine; tests that
+	// exercise deepseek-acp's settings.yaml mirroring enable it themselves
+	realDshACPInstalled = dshACPInstalled
+	dshACPInstalled = func() bool { return false }
 	// a desktop app's Restart never quits or opens one of this machine's
 	// (the Codex app, Claude Desktop, WorkBuddy the developer runs); the
 	// restart tests stand in for each step

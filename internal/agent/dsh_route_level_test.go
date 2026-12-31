@@ -52,6 +52,7 @@ func dshSaveStartEffort(t *testing.T, f, e string) {
 // sessions on that route start with: magpie's thinking default no longer
 // names an effort over it, on a sync, a round, a switch or a set.
 func TestDshRouteLevelOfTheUsersOwn(t *testing.T) {
+	dshWithACP(t)
 	home, dir, web := dshProtocolHome(t)
 	dshKeyFixture(dir)
 	a := dsh(home)

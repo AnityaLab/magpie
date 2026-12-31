@@ -18,7 +18,17 @@ import (
 // there too, beside the user's own routes and sections, and never a start
 // of magpie's (dsh 0.1 kept the user's pick there); Disconnect takes the
 // route out and leaves the rest.
+// dshWithACP marks deepseek-acp as installed for tests that verify
+// settings.yaml mirroring for deepseek-acp.
+func dshWithACP(t *testing.T) {
+	t.Helper()
+	prev := dshACPInstalled
+	dshACPInstalled = func() bool { return true }
+	t.Cleanup(func() { dshACPInstalled = prev })
+}
+
 func TestDshACPSettingsGetTheRoute(t *testing.T) {
+	dshWithACP(t)
 	home, dir, web := dshRouteHome(t)
 	os.WriteFile(web, []byte("# Your patch layer for this dsh profile.\n"), 0o644)
 	settings := filepath.Join(dir, "settings.yaml")
@@ -94,6 +104,7 @@ func TestDshACPSettingsGetTheRoute(t *testing.T) {
 // again, and an import of the user's own from before magpie's first is
 // kept aside rather than lost under magpie's.
 func TestDshACPSettingsWrittenAgain(t *testing.T) {
+	dshWithACP(t)
 	_, dir, web := dshRouteHome(t)
 	t.Setenv("DSH_HOME", dir)
 	os.WriteFile(web, []byte("# Your patch layer for this dsh profile.\n"), 0o644)
@@ -176,7 +187,7 @@ func TestWSLDshStoreOwnerOnly(t *testing.T) {
 		return nil, nil
 	}
 	t.Cleanup(func() { wslRun = run })
-	d := distro{Name: "Ubuntu", Root: root, Home: "/home/me", Has: map[string]bool{"bin:dsh": true},
+	d := distro{Name: "Ubuntu", Root: root, Home: "/home/me", Has: map[string]bool{"bin:dsh": true, "bin:deepseek-acp": true},
 		Gateway: "172.20.0.1", Running: true}
 	a := wslAgent(wslKindOf("dsh"), d)
 	if err := a.Field("model").Set("magpie/relay/glm-4.6"); err != nil {

@@ -2293,6 +2293,7 @@ var wslProbeScript = sync.OnceValue(func() string {
 	}
 	s += `[ -d "$HOME/` + wslCopilotDir + `" ] && echo dir:` + wslCopilotDir + `; `
 	s += `[ -d "$HOME/` + almaWSLDataDir + `" ] && echo dir:` + almaWSLDataDir + `; `
+	s += `p=$(wslcmd deepseek-acp) && echo "bin:deepseek-acp $p"; `
 	for _, dir := range wslAntigravityDirs {
 		s += `[ -d "$HOME/` + dir + `" ] && echo dir:` + dir + `; `
 	}

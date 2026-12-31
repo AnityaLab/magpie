@@ -158,6 +158,7 @@ const dshInstallRetry = 10 * time.Minute
 // in the error, the others done.
 func dshHooksPlugin(t *Target, file string, want bool, keep func(path string) error) error {
 	dir := t.Agent.Dir
+	localPIDs := t.Agent.WSL == ""
 	var errs []error
 	for _, patch := range agent.DshPatchFiles(dir) {
 		if filepath.Base(patch) != "cordis.patch.yml" {
@@ -166,7 +167,7 @@ func dshHooksPlugin(t *Target, file string, want bool, keep func(path string) er
 		profile := filepath.Dir(patch)
 		name := filepath.Base(profile)
 		if !want {
-			if err := dshDelHooksRow(patch, file, keep); err != nil {
+			if err := dshDelHooksRowAt(patch, file, keep, localPIDs); err != nil {
 				errs = append(errs, fmt.Errorf("profile %s: %w", name, err))
 			}
 			continue
@@ -175,7 +176,7 @@ func dshHooksPlugin(t *Target, file string, want bool, keep func(path string) er
 		if err != nil && dshInstalled(profile, dshHooksPkg) != "" && dshInstalled(profile, dshHooksProtocol) != "" {
 			// installed already (by the user, or by magpie while its
 			// carrier was here): the row is all it needs
-			if err := dshPutHooksRow(patch, file, keep); err != nil {
+			if err := dshPutHooksRowAt(patch, file, keep, localPIDs); err != nil {
 				errs = append(errs, fmt.Errorf("profile %s: %w", name, err))
 			}
 			continue
@@ -183,7 +184,7 @@ func dshHooksPlugin(t *Target, file string, want bool, keep func(path string) er
 		if err != nil {
 			errs = append(errs, fmt.Errorf("profile %s: %w", name, err))
 			// nothing can load the plugin there, so no row of magpie's points at it
-			if derr := dshDelHooksRow(patch, file, keep); derr != nil {
+			if derr := dshDelHooksRowAt(patch, file, keep, localPIDs); derr != nil {
 				errs = append(errs, fmt.Errorf("profile %s: %w", name, derr))
 			}
 			continue
@@ -196,7 +197,7 @@ func dshHooksPlugin(t *Target, file string, want bool, keep func(path string) er
 			if failed && time.Since(at) < dshInstallRetry {
 				errs = append(errs, fmt.Errorf("profile %s: the hooks plugin didn't install a moment ago; trying again later", name))
 				// a plugin the user removed leaves no row of magpie's behind
-				if err := dshDelHooksRow(patch, file, keep); err != nil {
+				if err := dshDelHooksRowAt(patch, file, keep, localPIDs); err != nil {
 					errs = append(errs, fmt.Errorf("profile %s: %w", name, err))
 				}
 				continue
@@ -215,13 +216,13 @@ func dshHooksPlugin(t *Target, file string, want bool, keep func(path string) er
 			if err != nil {
 				errs = append(errs, fmt.Errorf("profile %s: %w", name, err))
 				// the plugin isn't there, so no row of magpie's points at it
-				if derr := dshDelHooksRow(patch, file, keep); derr != nil {
+				if derr := dshDelHooksRowAt(patch, file, keep, localPIDs); derr != nil {
 					errs = append(errs, fmt.Errorf("profile %s: %w", name, derr))
 				}
 				continue
 			}
 		}
-		if err := dshPutHooksRow(patch, file, keep); err != nil {
+		if err := dshPutHooksRowAt(patch, file, keep, localPIDs); err != nil {
 			errs = append(errs, fmt.Errorf("profile %s: %w", name, err))
 		}
 	}
@@ -286,6 +287,15 @@ func (p *dshPatches) dshHooksItem(file string) (mine int, theirs bool) {
 }
 
 func dshPutHooksRow(patch, file string, keep func(string) error) error {
+	return dshPutHooksRowAt(patch, file, keep, true)
+}
+
+func dshPutHooksRowAt(patch, file string, keep func(string) error, localPIDs bool) error {
+	unlock, err := agent.LockDshProfile(context.Background(), patch, localPIDs)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	p, err := dshRead(patch)
 	if err != nil {
 		return err
@@ -317,6 +327,21 @@ func dshPutHooksRow(patch, file string, keep func(string) error) error {
 }
 
 func dshDelHooksRow(patch, file string, keep func(string) error) error {
+	return dshDelHooksRowAt(patch, file, keep, true)
+}
+
+func dshDelHooksRowAt(patch, file string, keep func(string) error, localPIDs bool) error {
+	if _, err := os.Stat(patch); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	unlock, err := agent.LockDshProfile(context.Background(), patch, localPIDs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer unlock()
 	p, err := dshRead(patch)
 	if err != nil {
 		if os.IsNotExist(err) {

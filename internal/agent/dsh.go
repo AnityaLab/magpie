@@ -815,10 +815,23 @@ func dshLook(path string) ([]string, []dshItem, error) {
 // gets its entries and gives them back as they are to be, and whether they
 // are written. The list is written once, and the user's own values it
 // replaces or puts back go into the stash and out of it with that write
-// (place.once): one that can't be written keeps them. dsh saves its lists
-// itself too (a model picked in it, its Models page), and one it saved
-// meanwhile is read again, not written over.
+// (place.once): one that can't be written keeps them. For a profile patch
+// list, the read-modify-write runs under DSH's <profile>/package.json.lock
+// so concurrent DSH/dshmarket edits are waited for and preserved instead of
+// clobbered (#12033).
 func dshChange(at place, f string, change func(at place, items []dshItem) (_ []dshItem, write bool, err error)) error {
+	return dshChangeContext(context.Background(), at, f, change)
+}
+
+func dshChangeContext(ctx context.Context, at place, f string, change func(at place, items []dshItem) (_ []dshItem, write bool, err error)) error {
+	if lockPath := dshProfileLockPath(f); lockPath != "" {
+		localPIDs := at.wsl == nil && at.spell == nil
+		unlock, err := dshLockProfile(ctx, lockPath, localPIDs)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	return at.once(func(at place, files []string) error {
 		b, err := edit.Read(files[0])
 		if err != nil {
@@ -2051,10 +2064,38 @@ func dshProfilesCompat(dir string, providers *yaml.Node) {
 	}
 }
 
+// dshACPInstalled reports whether deepseek-acp is installed on this
+// machine: the one client that reads $DSH_HOME/settings.yaml instead of a
+// profile's cordis.patch.yml. A var for tests.
+var (
+	dshACPInstalled     = func() bool { return binAt("deepseek-acp") != "" }
+	realDshACPInstalled = dshACPInstalled
+)
+
+// dshShouldCreateSettings reports whether magpie should create a missing
+// $DSH_HOME/settings.yaml. DSH 0.2+ (including DSH 0.4.0 Desktop) imports
+// settings.yaml into the active profile on every startup and renames it to
+// settings.yaml.imported; recreating it when deepseek-acp is not installed
+// triggers a legacy re-import and cordis.patch.yml rewrite loop on every
+// boot (#12033). Private app homes (DSH Desktop, DS Bot) and headless
+// generations are never read by deepseek-acp.
+func dshShouldCreateSettings(at place, dir string) bool {
+	if DshAppHome(dir) || at.gen {
+		return false
+	}
+	if at.spell != nil {
+		return at.wsl != nil && at.wsl.Has["bin:deepseek-acp"]
+	}
+	return dshACPInstalled()
+}
+
 // dshSettingsAgain gives settings.yaml magpie's routes while the profiles
 // have them (the web's, first, as dshMirrorHome reads it), and takes them
 // out when they don't; with unpick, the model dsh 0.1.x saved there as
-// picked goes in the same write. A dsh before profiles is left as it is.
+// picked goes in the same write. A missing settings.yaml is created only
+// when deepseek-acp is installed (dshShouldCreateSettings), so DSH 0.4.0
+// users without deepseek-acp do not hit a startup legacy re-import loop.
+// A dsh before profiles is left as it is.
 func dshSettingsAgain(at place, dir string, models []catalog.Model, gw string, unpick bool) error {
 	files := dshProfiles(dir)
 	if len(files) == 0 {
@@ -2066,7 +2107,14 @@ func dshSettingsAgain(at place, dir string, models []catalog.Model, gw string, u
 	if !route && !unpick {
 		return nil
 	}
+	settingsPath := dshSettings(dir)
+	if edit.Gone(settingsPath) && !dshShouldCreateSettings(at, dir) {
+		return nil
+	}
 	return at.once(func(_ place, in []string) error {
+		if edit.Gone(in[0]) && !dshShouldCreateSettings(at, dir) {
+			return nil
+		}
 		if route {
 			if err := dshSettingsRoute(in[0], dir, on, models, gw); err != nil {
 				return err
@@ -2076,7 +2124,7 @@ func dshSettingsAgain(at place, dir string, models []catalog.Model, gw string, u
 			return edit.DelYAML(in[0], "agent-default-model")
 		}
 		return nil
-	}, dshSettings(dir))
+	}, settingsPath)
 }
 
 // dshKeepImported copies settings.yaml.imported, what dsh imported from the

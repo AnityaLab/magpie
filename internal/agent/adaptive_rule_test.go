@@ -56,6 +56,7 @@ func TestPiAgentsAskGeminiAdaptively(t *testing.T) {
 // out of the profile at each start (the reporter's compat went on
 // restart).
 func TestDshHandSetCompatOutlivesGeminiRuleAndRestart(t *testing.T) {
+	dshWithACP(t)
 	home, dir, _ := dshRouteHome(t)
 	dshKeyFixture(dir)
 	if err := provider.Save(provider.Provider{ID: "anth", Name: "Anth", Key: "k", Anthropic: "http://127.0.0.1:1", Models: []string{"gemini-4-hydrogen", "gemini-4-carbon"}}); err != nil {

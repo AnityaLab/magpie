@@ -2413,7 +2413,7 @@ func (f *mcpFile) putEntry(s *Server, o ordered) error {
 		return edit.SetYAML(f.Path, edit.KV{Path: f.key() + "." + s.Name, Value: o})
 	case fmtDsh:
 		for _, p := range f.files() {
-			if err := dshPut(p, s.Name, o); err != nil {
+			if err := dshPut(p, s.Name, o, !f.WSL); err != nil {
 				return err
 			}
 		}
@@ -2481,7 +2481,7 @@ func (f *mcpFile) del(name string) error {
 	switch f.Format {
 	case fmtDsh:
 		for _, p := range f.files() {
-			if err := dshDel(p, name); err != nil {
+			if err := dshDel(p, name, !f.WSL); err != nil {
 				return err
 			}
 		}

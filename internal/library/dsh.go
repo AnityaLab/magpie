@@ -19,6 +19,7 @@ package library
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
 )
@@ -244,7 +246,14 @@ func dshEntries(path string) (map[string]map[string]any, error) {
 
 // dshPut writes the server as magpie's insert, in place of magpie's one
 // by that name, or of the user's row, which leaves the user's insert.
-func dshPut(path, name string, o ordered) error {
+// For profile patch lists, the read-modify-write runs under DSH's
+// <profile>/package.json.lock (#12033).
+func dshPut(path, name string, o ordered, localPIDs bool) error {
+	unlock, err := agent.LockDshProfile(context.Background(), path, localPIDs)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	p, err := dshRead(path)
 	if err != nil {
 		return err
@@ -273,7 +282,15 @@ func dshPut(path, name string, o ordered) error {
 	return p.write(path)
 }
 
-func dshDel(path, name string) error {
+func dshDel(path, name string, localPIDs bool) error {
+	unlock, err := agent.LockDshProfile(context.Background(), path, localPIDs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer unlock()
 	p, err := dshRead(path)
 	if err != nil {
 		return err

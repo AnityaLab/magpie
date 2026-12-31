@@ -66,6 +66,7 @@ func dshRouteIdle(t *testing.T, path string, list bool) map[string]int {
 // magpie's routes, in every profile and in deepseek-acp's settings.yaml,
 // now wait as long as the gateway does.
 func TestDshRoutesWaitAsLongAsTheGateway(t *testing.T) {
+	dshWithACP(t)
 	home, dir, web := dshRouteHome(t)
 	os.WriteFile(web, []byte("# Your patch layer for this dsh profile.\n"), 0o644)
 	a := dsh(home)
